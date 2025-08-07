@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lava Chicken</title>
+  <style>
+    :root{
+      --bg:#0e0e10;
+      --fg:#e8e8f0;
+      --accent:#ffcc33;
+      --red:#ff4d4d;
+      --green:#55e36b;
+      --panel:rgba(20,20,24,.9);
+    }
+    html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui, -apple-system, Segoe UI, Roboto, Inter, Arial, sans-serif;}
+    #wrap{display:grid;place-items:center;height:100%;padding:12px;}
+    canvas{background:#15151a;box-shadow:0 10px 30px rgba(0,0,0,.5);border-radius:12px;image-rendering:pixelated;}
+    .overlay{position:fixed;inset:0;display:grid;place-items:center;pointer-events:none}
+    .card{pointer-events:auto;background:var(--panel);border:1px solid #2a2a33;border-radius:16px;padding:18px 20px;max-width:720px;width:min(92vw,720px);backdrop-filter:blur(6px)}
+    h1{margin:.2rem 0 0;font-size:28px}
+    .muted{opacity:.8}
+    .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+    .btn{appearance:none;border:0;border-radius:12px;padding:10px 14px;background:var(--accent);color:#222;font-weight:700;cursor:pointer}
+    .btn.secondary{background:#2e2e38;color:#eaeaf0;border:1px solid #3a3a45}
+    .kbd{display:inline-grid;place-items:center;min-width:28px;padding:6px 8px;border-radius:8px;background:#1f1f26;border:1px solid #2a2a33;margin:0 4px;font-weight:700}
+    .stats{position:fixed;left:16px;top:12px;color:#fff;font-weight:700;text-shadow:0 2px 6px #000}
+    .stat{display:inline-block;margin-right:16px}
+    .toast{position:fixed;right:16px;top:12px;background:var(--panel);border:1px solid #2a2a33;padding:8px 12px;border-radius:10px}
+    .mobile{display:none}
+    @media (max-width: 820px){.mobile{display:block}}
+  </style>
+</head>
+<body>
+  <div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+  <div class="stats" id="hud"></div>
+  <div class="toast muted" id="tip">Pro tip: hold <span class="kbd">Space</span> to flap. Tap <span class="kbd">Shift</span> to dash!</div>
+
+  <div class="overlay" id="startOverlay">
+    <div class="card">
+      <h1>🐔 Lava Chicken</h1>
+      <p class="muted">Survive the rising lava, hop across platforms, and gobble as many golden seeds as you can. Inspired by blocky worlds and volcanic chaos.</p>
+      <div class="row muted" style="margin:.5rem 0 1rem">
+        <div>
+          <div><span class="kbd">←</span><span class="kbd">→</span> / <span class="kbd">A</span><span class="kbd">D</span> — move</div>
+          <div><span class="kbd">↑</span> / <span class="kbd">W</span> — jump</div>
+          <div><span class="kbd">Space</span> — flap (hover)</div>
+          <div><span class="kbd">Shift</span> — dash (cooldown)</div>
+          <div><span class="kbd">P</span> — pause</div>
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn" id="btnStart">Start</button>
+        <button class="btn secondary" id="btnEasy">Chill Mode</button>
+      </div>
+      <p class="mobile muted" style="margin-top:12px">Tip: On mobile, use the on‑screen controls. Rotate to landscape for best results.</p>
+    </div>
+  </div>
+
+  <div class="overlay" id="gameOver" style="display:none">
+    <div class="card">
+      <h1>🪦 Roasted Chicken!</h1>
+      <p id="finalStats" class="muted">You survived 0s and collected 0 seeds.</p>
+      <div class="row">
+        <button class="btn" id="btnRetry">Play Again</button>
+        <button class="btn secondary" id="btnMenu">Main Menu</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  (()=>{
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const hud = document.getElementById('hud');
+    const startOverlay = document.getElementById('startOverlay');
+    const gameOver = document.getElementById('gameOver');
+    const finalStats = document.getElementById('finalStats');
+    const tip = document.getElementById('tip');
+
+    const W = canvas.width;
+    const H = canvas.height;
+    const GRAVITY = 0.45;      // base gravity
+    const JUMP_VEL = -9.6;     // jump strength
+    const FLAP_FORCE = -0.55;  // sustained lift per frame while held
+    const MAX_FLAPS = 34;      // stamina frames per airtime
+    const DASH_SPEED = 10.5;
+    const DASH_COOLDOWN = 1100; // ms
+
+    const RNG = (min,max)=>Math.random()*(max-min)+min;
+    const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+
+    // Game state
+    let state;
+
+    const defaultConfig = {
+      lavaRise: 0.22,
+      lavaPulseMin: 2.5,
+      lavaPulseMax: 6.0,
+      platformGapY: [70, 130],
+      platformGapX: [60, 220],
+      platformW: [70, 180],
+      platformH: 18,
+      platformFragileChance: 0.22,
+      seedChance: 0.55,
+      rareSeedChance: 0.08,
+      mobChance: 0.12,
+      difficultyScale: 0.00018 // per ms
+    };
+
+    const chillConfig = {
+      ...defaultConfig,
+      lavaRise: 0.14,
+      platformGapY: [90, 150],
+      platformFragileChance: 0.08,
+      mobChance: 0.04,
+      difficultyScale: 0.00009
+    };
+
+    // Input handling
+    const keys = new Set();
+    let flapHeld = false;
+    let lastDash = -9999;
+
+    addEventListener('keydown', (e)=>{
+      if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Shift','KeyW','KeyA','KeyS','KeyD','KeyP'].includes(e.code)) e.preventDefault();
+      if(e.code==='KeyP'){ state.paused = !state.paused; return; }
+      keys.add(e.code);
+      if(e.code==='Space') flapHeld = true;
+    });
+    addEventListener('keyup', (e)=>{
+      keys.delete(e.code);
+      if(e.code==='Space') flapHeld = false;
+    });
+
+    // Entities
+    class Player{
+      constructor(x,y){
+        this.x=x;this.y=y;this.vx=0;this.vy=0;
+        this.w=22;this.h=18;
+        this.onGround=false;
+        this.flapStamina=MAX_FLAPS;
+        this.facing=1; // 1 or -1
+        this.dead=false;
+        this.dashing=false;
+      }
+      rect(){return {x:this.x, y:this.y, w:this.w, h:this.h}}
+      update(dt){
+        if(this.dead) return;
+        const left = keys.has('ArrowLeft')||keys.has('KeyA');
+        const right = keys.has('ArrowRight')||keys.has('KeyD');
+        const up = keys.has('ArrowUp')||keys.has('KeyW');
+        const dash = keys.has('ShiftLeft')||keys.has('ShiftRight');
+
+        // horizontal control
+        const accel = 0.9;
+        if(left) { this.vx = clamp(this.vx - accel, -4.4, 4.4); this.facing=-1; }
+        if(right){ this.vx = clamp(this.vx + accel, -4.4, 4.4); this.facing=1; }
+        if(!left && !right){ this.vx *= 0.85; if(Math.abs(this.vx)<0.05) this.vx=0; }
+
+        // jump
+        if(up && this.onGround){ this.vy = JUMP_VEL; this.onGround=false; this.flapStamina=MAX_FLAPS; }
+
+        // flap hover
+        if(flapHeld && !this.onGround && this.flapStamina>0){ this.vy += FLAP_FORCE; this.flapStamina--; }
+
+        // dash
+        if(dash && performance.now()-lastDash>DASH_COOLDOWN){
+          lastDash = performance.now();
+          this.vx = DASH_SPEED * this.facing;
+          this.dashing = true;
+          setTimeout(()=>this.dashing=false, 140);
+        }
+
+        // gravity
+        this.vy += GRAVITY;
+
+        // integrate
+        this.x += this.vx;
+        this.y += this.vy;
+
+        // collide with world bounds
+        if(this.x<0) { this.x=0; this.vx=0; }
+        if(this.x+this.w>W){ this.x=W-this.w; this.vx=0; }
+
+        // platforms
+        this.onGround=false;
+        for(const p of state.platforms){
+          if(p.destroyed) continue;
+          const r=this.rect();
+          if(AABB(r, p)){
+            // Coming from above
+            if(this.vy>0 && r.y + r.h - this.vy <= p.y+2){
+              this.y = p.y - this.h; this.vy = 0; this.onGround=true; this.flapStamina=MAX_FLAPS;
+              if(p.fragile){ p.crack += RNG(0.3, 0.7); if(p.crack>=1){ p.destroyed=true; boom(p.x+p.w/2, p.y, 6, '#bbb'); }}
+            } else {
+              // basic side bump
+              if(r.x < p.x) this.x = p.x - this.w; else this.x = p.x + p.w;
+              this.vx = 0.2 * -Math.sign(this.vx||this.facing);
+            }
+          }
+        }
+
+        // seeds
+        for(const s of state.seeds){
+          if(!s.collected && AABB(this.rect(), s)){
+            s.collected=true;
+            if(s.rare){ state.score+=50; toast('+50 ⭐ Diamond Seed!'); boom(s.x, s.y, 10, '#66e1ff'); }
+            else { state.score+=10; boom(s.x, s.y, 7, '#ffd54a'); }
+          }
+        }
+
+        // mobs
+        for(const m of state.mobs){
+          if(m.dead) continue;
+          m.update(dt);
+          if(AABB(this.rect(), m.rect())){
+            if(this.dashing){ m.dead=true; state.score+=25; boom(m.x+m.w/2, m.y, 12, '#ff6666'); }
+            else { this.die(); }
+          }
+        }
+
+        // lava death
+        if(this.y + this.h >= state.lavaY){ this.die(); }
+      }
+      die(){ if(!this.dead){ this.dead=true; state.gameOver(); }}
+      draw(){
+        // chicken sprite (pixel-y)
+        const x=this.x|0, y=this.y|0;
+        // shadow
+        ctx.fillStyle='rgba(0,0,0,0.25)'; ctx.fillRect(x+2, y+this.h-2, this.w-4, 3);
+        // body
+        rectPattern(x, y, this.w, this.h, '#fff', '#e9e9e9');
+        // wing
+        ctx.fillStyle='#f5f5f5'; ctx.fillRect(x+ (this.facing>0?7:3), y+6, 8, 6);
+        // beak
+        ctx.fillStyle='#ffb000'; ctx.fillRect(x+(this.facing>0?this.w-2: -2), y+7, 4, 4);
+        // comb
+        ctx.fillStyle='#ff5a6b'; ctx.fillRect(x+6, y-3, 6, 3);
+        // eye
+        ctx.fillStyle='#000'; ctx.fillRect(x+(this.facing>0?x%2?13:12:4), y+4, 2, 2);
+      }
+    }
+
+    class Platform{
+      constructor(x,y,w,h,fragile=false){ this.x=x;this.y=y;this.w=w;this.h=h;this.fragile=fragile;this.crack=0;this.destroyed=false; }
+      draw(){
+        if(this.destroyed) return;
+        // top highlight
+        ctx.fillStyle='#2e2e36'; ctx.fillRect(this.x, this.y, this.w, this.h);
+        for(let i=0;i<this.w;i+=8){ ctx.fillStyle='#3a3a44'; ctx.fillRect(this.x+i, this.y+2, 6, this.h-4); }
+        if(this.fragile){
+          ctx.strokeStyle=`rgba(255,255,255,${0.15+0.6*this.crack})`;
+          ctx.lineWidth=1.5; ctx.beginPath();
+          for(let i=0;i<3;i++){ let cx=this.x+RNG(4,this.w-4), cy=this.y+RNG(2,this.h-2); ctx.moveTo(cx,cy); ctx.lineTo(cx+RNG(-18,18), cy+RNG(-8,8)); }
+          ctx.stroke();
+        }
+      }
+    }
+
+    class Seed{
+      constructor(x,y,rare=false){ this.x=x;this.y=y;this.w=10;this.h=10;this.rare=rare;this.collected=false; this.t=0; }
+      update(dt){ this.t+=dt; }
+      draw(){ if(this.collected) return; const bob = Math.sin(this.t*0.006)*2; 
+        ctx.save(); ctx.translate(this.x, this.y + bob);
+        if(this.rare){ drawDiamond(); } else { drawSeed(); }
+        ctx.restore();
+      }
+    }
+
+    class Mob{
+      constructor(x,y){ this.x=x;this.y=y;this.w=20;this.h=22; this.vx = RNG(-1.1,1.1); this.dead=false; }
+      rect(){return {x:this.x,y:this.y,w:this.w,h:this.h}}
+      update(dt){ if(this.dead) return; this.x+=this.vx; if(this.x<0||this.x+this.w>W) this.vx*=-1; if(this.y+this.h>=state.lavaY){ this.dead=true; boom(this.x+this.w/2, this.y, 8, '#ffa07a'); } }
+      draw(){ if(this.dead) return; const x=this.x|0,y=this.y|0; rectPattern(x,y,this.w,this.h,'#3c4','#2a3'); ctx.fillStyle='#000'; ctx.fillRect(x+5,y+6,3,3); ctx.fillRect(x+12,y+6,3,3); }
+    }
+
+    // Particles
+    const particles=[];
+    function boom(x,y,n,col){ for(let i=0;i<n;i++){ particles.push({x,y,vx:RNG(-2,2),vy:RNG(-3,0),g:0.18,a:1, r:RNG(1,3), col}); } }
+    function updateParticles(){
+      for(const p of particles){ p.vy+=p.g; p.x+=p.vx; p.y+=p.vy; p.a-=0.02; }
+      for(let i=particles.length-1;i>=0;i--){ if(particles[i].a<=0) particles.splice(i,1); }
+    }
+    function drawParticles(){
+      for(const p of particles){ ctx.globalAlpha=clamp(p.a,0,1); ctx.fillStyle=p.col; ctx.fillRect(p.x,p.y,p.r,p.r); }
+      ctx.globalAlpha=1;
+    }
+
+    // Rendering helpers
+    function AABB(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+    function rectPattern(x,y,w,h,c1,c2){
+      ctx.fillStyle=c1; ctx.fillRect(x,y,w,h);
+      ctx.fillStyle=c2; for(let i=0;i<w;i+=4){ ctx.fillRect(x+i, y+((i/4)%2?0:2), 2, h-((i/4)%2?2:4)); }
+    }
+    function drawSeed(){
+      ctx.fillStyle='#ffd54a'; ctx.fillRect(-5,-4,10,8); // seed body
+      ctx.fillStyle='#e2b62a'; ctx.fillRect(-2,-4,4,8);
+      ctx.fillStyle='#806400'; ctx.fillRect(-1,-6,2,2); // top nub
+    }
+    function drawDiamond(){
+      ctx.fillStyle='#9be3ff'; ctx.fillRect(-4,-2,8,4);
+      ctx.fillRect(-2,-4,4,8);
+      ctx.fillStyle='#d0f3ff'; ctx.fillRect(-1,-1,2,2);
+    }
+
+    function drawBackground(){
+      // sky gradient
+      const g = ctx.createLinearGradient(0,0,0,H);
+      g.addColorStop(0,'#0f0f18');
+      g.addColorStop(1,'#1a1a22');
+      ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+      // distant blocky mountains
+      ctx.globalAlpha=0.35;
+      for(let i=0;i<6;i++){
+        const mx = (i*180 + (state.time*0.01))% (W+220) - 220;
+        const mh = 120 + (i%3)*30; const my = H - state.lavaY*0.25 - mh - 120;
+        rectPattern(mx,my,200,mh,'#1c1c24','#22222c');
+      }
+      ctx.globalAlpha=1;
+    }
+
+    function drawLava(){
+      const y = state.lavaY;
+      // body
+      rectPattern(0,y,W,H-y,'#b33020','#d23f2a');
+      // waves
+      ctx.strokeStyle='rgba(255,200,120,.6)';
+      ctx.lineWidth=3; ctx.beginPath();
+      const t = state.time*0.004;
+      for(let x=0;x<=W;x+=16){ const wy = y + Math.sin((x*0.04)+t)*4 + 2*Math.sin((x*0.11)-t*0.8); if(x===0) ctx.moveTo(x,wy); else ctx.lineTo(x,wy); }
+      ctx.stroke();
+      // glow
+      ctx.fillStyle='rgba(255,80,20,0.06)'; ctx.fillRect(0, y-60, W, 60);
+    }
+
+    // World generators
+    function spawnColumn(){
+      const last = state.platforms[state.platforms.length-1];
+      const gapY = RNG(state.cfg.platformGapY[0], state.cfg.platformGapY[1]);
+      const y = Math.max(60, (last? last.y : H-120) - gapY);
+      const w = RNG(state.cfg.platformW[0], state.cfg.platformW[1]);
+      const h = state.cfg.platformH;
+      const gapX = RNG(state.cfg.platformGapX[0], state.cfg.platformGapX[1]);
+      const x = clamp((last? last.x + (Math.random()<0.5? -gapX : gapX) : W*0.5), 24, W-24-w);
+      const fragile = Math.random() < state.cfg.platformFragileChance;
+      const p = new Platform(x,y,w,h,fragile);
+      state.platforms.push(p);
+
+      // maybe put seed
+      if(Math.random()<state.cfg.seedChance){
+        const rare = Math.random()<state.cfg.rareSeedChance;
+        state.seeds.push(new Seed(x+w/2, y-12, rare));
+      }
+      // maybe put mob
+      if(Math.random()<state.cfg.mobChance){
+        state.mobs.push(new Mob(x+w/2-10, y-22));
+      }
+    }
+
+    function pruneOffscreen(){
+      const cutY = state.cameraY - 40;
+      state.platforms = state.platforms.filter(p=>p.y+p.h>cutY && !p.destroyed);
+      state.seeds = state.seeds.filter(s=>!s.collected && s.y>cutY);
+      state.mobs = state.mobs.filter(m=>!m.dead && m.y>cutY);
+    }
+
+    function setup(config){
+      state = {
+        running:false, paused:false, time:0, startTime:0, elapsed:0,
+        score:0, bestScore: Number(localStorage.lc_best||0),
+        cameraY: H-140,
+        lavaY: H-40,
+        platforms:[], seeds:[], mobs:[],
+        player: new Player(W*0.5-12, H-180),
+        cfg: JSON.parse(JSON.stringify(config||defaultConfig)),
+        lavaPulseTimer: 0,
+        lavaPulse: 1,
+        gameOver(){
+          this.running=false;
+          finalStats.textContent = `You survived ${Math.floor(this.elapsed/1000)}s and collected ${this.score} points. Best: ${Math.max(this.bestScore, this.score)}.`;
+          if(this.score>this.bestScore){ localStorage.lc_best=this.score; }
+          gameOver.style.display='grid';
+        }
+      };
+
+      // initial platforms
+      let y = H-120; let x = W*0.5-60;
+      for(let i=0;i<10;i++){ const p=new Platform(x,y,120,18,false); state.platforms.push(p); y-=RNG(70,110); x=clamp(x+RNG(-140,140), 24, W-144); }
+      // sprinkle some collectibles after initial safe start
+      for(let i=0;i<6;i++){ spawnColumn(); }
+
+      hud.innerHTML = `<span class="stat">Score: <strong>${state.score}</strong></span><span class="stat">Best: <strong>${state.bestScore}</strong></span><span class="stat">Time: <strong>0s</strong></span>`;
+    }
+
+    function start(config){
+      setup(config);
+      startOverlay.style.display='none';
+      gameOver.style.display='none';
+      state.running=true; state.paused=false; state.startTime=performance.now(); state.time=0;
+      loop();
+    }
+
+    // UI helpers
+    let toastTimer=0; function toast(msg){ tip.textContent=msg; tip.style.opacity='1'; clearTimeout(toastTimer); toastTimer=setTimeout(()=>{ tip.style.opacity='0.2'; }, 1600); }
+
+    // Main loop
+    let last=0; function loop(t){ if(!state.running) return; requestAnimationFrame(loop); if(state.paused){ last=t; draw(); return; }
+      if(!last) last=t; const dt = Math.min(32, t-last); last=t; state.time+=dt; state.elapsed = state.time;
+
+      // difficulty scaling
+      const s = 1 + state.cfg.difficultyScale * state.elapsed;
+
+      // update lava
+      state.lavaPulseTimer -= dt/1000;
+      if(state.lavaPulseTimer<=0){ state.lavaPulseTimer = RNG(state.cfg.lavaPulseMin, state.cfg.lavaPulseMax); state.lavaPulse = RNG(0.8, 2.3); }
+      state.lavaY -= - (state.cfg.lavaRise * s * state.lavaPulse); // rises upward (y decreases negative so add)
+      state.lavaY = Math.min(state.lavaY, H-20);
+
+      // camera follows player upward
+      state.cameraY = Math.min(state.cameraY, state.player.y - 140);
+
+      // spawn new platforms above the camera
+      const topMost = state.platforms.reduce((min,p)=>Math.min(min,p.y), H);
+      while(topMost - 140 > 0 && state.platforms.length<26){ spawnColumn(); }
+      // also ensure we always have something above the camera
+      while(state.platforms.filter(p=>p.y < state.cameraY-180).length<6){ spawnColumn(); }
+
+      // update seeds and particles
+      for(const sd of state.seeds) sd.update(dt);
+      updateParticles();
+
+      // update player
+      state.player.update(dt);
+
+      // prune
+      pruneOffscreen();
+
+      // ui
+      hud.innerHTML = `<span class="stat">Score: <strong>${state.score}</strong></span><span class="stat">Best: <strong>${Math.max(state.bestScore, state.score)}</strong></span><span class="stat">Time: <strong>${Math.floor(state.elapsed/1000)}s</strong></span>`;
+
+      // draw
+      draw();
+    }
+
+    function draw(){
+      ctx.save();
+      // camera translate
+      ctx.clearRect(0,0,W,H);
+      drawBackground();
+
+      // world space origin
+      ctx.save();
+      const camOffset = -state.cameraY + (H*0.6);
+      ctx.translate(0, camOffset);
+
+      // platforms
+      for(const p of state.platforms) p.draw();
+      // seeds
+      for(const s of state.seeds) s.draw();
+      // mobs
+      for(const m of state.mobs) m.draw();
+
+      // player
+      state.player.draw();
+
+      // lava (draw last so it overlays)
+      drawLava();
+
+      // height marker
+      ctx.fillStyle='rgba(255,255,255,0.06)'; for(let y=0;y<H*4;y+=40){ ctx.fillRect(0, y, W, 1); }
+
+      ctx.restore();
+
+      // vignette
+      const vg = ctx.createRadialGradient(W/2, H/2, 0, W/2, H/2, Math.max(W,H)*0.7);
+      vg.addColorStop(0,'rgba(0,0,0,0)'); vg.addColorStop(1,'rgba(0,0,0,0.45)');
+      ctx.fillStyle=vg; ctx.fillRect(0,0,W,H);
+
+      ctx.restore();
+    }
+
+    // Buttons
+    document.getElementById('btnStart').onclick=()=>start(defaultConfig);
+    document.getElementById('btnEasy').onclick=()=>start(chillConfig);
+    document.getElementById('btnRetry').onclick=()=>start(defaultConfig);
+    document.getElementById('btnMenu').onclick=()=>{ gameOver.style.display='none'; startOverlay.style.display='grid'; };
+
+    // Initialize menu state
+    setup(defaultConfig);
+    draw();
+  })();
+  </script>
+</body>
+</html>
